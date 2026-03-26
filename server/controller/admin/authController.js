@@ -1,0 +1,294 @@
+const db = require('../../models');
+const bcrypt = require('bcryptjs');
+const helper = require('../../utils/helper');
+const { Validator } = require('node-input-validator');
+const jwt = require("jsonwebtoken");
+const { Op } = require("sequelize");
+
+
+
+// signup is happening in users side , here only login happening
+module.exports = {
+
+
+ login: async (req, res) => {
+    try {
+        const { email, password } = req.body;
+
+        if (!email || !password) {
+            return helper.error(res, "Email and Password are required");
+        }
+
+        const userData = await db.users.findOne({ where: { email } });
+
+        if (!userData) {
+            return helper.error(res, "Invalid credentials");
+        }
+
+        // number 3 is employe,  1 means he is aproved  (in real world scenerio employee coudld be admin , operation manager, support agent)
+        if (userData.role === '3' && userData.approve !== '1') {
+            return helper.error(res, "You are not eligible to login. Please wait.");
+        }
+
+        const isPasswordValid = await bcrypt.compare(password, userData.password);
+
+        if (!isPasswordValid) {
+            return helper.error(res, "Invalid credentials");
+        }
+
+        const token = jwt.sign(
+            {
+                id: userData.id,
+                email: userData.email,
+                role: userData.role
+            },
+            process.env.JWT_SECRET
+        );
+
+        // we will show userResponse in return so before that storingit in variable by converting in json and then removing the password from variable
+        const userResponse = { ...userData.toJSON() };
+        delete userResponse.password;
+
+        return helper.success(res, "Login successful", {
+            token,
+            user: userResponse
+        });
+
+    } catch (error) {
+        return helper.error(res, error.message);
+    }
+},
+
+
+    profile: async (req, res) => {
+        try {
+            const userId = req.user.id; // coming from  jwt
+            const find_user = await db.users.findByPk(userId, {});
+            return helper.success(res, "Profile fetched successfully", find_user);
+        } catch (error) {
+            return helper.error(res, error.message);
+        }
+    },
+
+    // admin update their own profile
+    editProfile: async (req, res) => {
+        try {
+            const userId = req.user.id; // find for admin only
+            const find_user = await db.users.findByPk(userId);
+            if (!find_user) {
+                return helper.error(res, "User not found", 403);
+            }
+               // handle image upload
+  let imagePath = null;
+      if (req.files && req.files.image) {
+        imagePath = await helper.fileUpload(req.files.image)
+      }
+
+            // logic says , if new value given  use it  else keep old one
+            await db.users.update(
+                {
+                    firstName: req.body.firstName || find_user.firstName,
+                    lastName: req.body.lastName || "",
+                    location: req.body.location || find_user.location,
+                    phoneNumber: req.body.phoneNumber || find_user.phoneNumber,
+                    countryCode: req.body.countryCode || find_user.countryCode,
+                    image: imagePath,
+                    adminCommission: req.body.adminCommission || find_user.adminCommission
+                },
+                { where: { id: userId } }
+            );
+
+            const updatedProfile = await db.users.findByPk(userId, {});
+            return helper.success(res, "Profile updated successfully", updatedProfile);
+
+        } catch (error) {
+            return helper.error(res, error.message);
+        }
+    },
+    resetPassword: async (req, res) => {
+        try {
+            const { password, newPassword } = req.body;
+            const token = req.headers.authorization?.split(' ')[1];
+
+            if (!token) {
+                return helper.error(res, "No token provided");
+            }
+           // verify token
+            const decoded = jwt.verify(token, process.env.JWT_SECRET);
+            const userId = decoded.id;
+
+             // find user
+            const find_data = await db.users.findByPk(userId);
+            if (!find_data) {
+                return helper.error(res, "User not found");
+            }
+
+            const isPasswordMatch = await bcrypt.compare(password, find_data.password);
+            if (!isPasswordMatch) {
+                return helper.error(res, "Old password is incorrect");
+            }
+            const isNewSameAsOld = await bcrypt.compare(newPassword, find_data.password);
+            if (isNewSameAsOld) {
+                return helper.error(res, "New password cannot be the same as the old password");
+            }
+         // has new password
+            const hashedNewPassword = await bcrypt.hash(newPassword, 10);
+            await db.users.update(
+                { password: hashedNewPassword },
+                { where: { id: userId } }
+            );
+
+            return helper.success(res, "Password changed successfully");
+        } catch (error) {
+            return helper.error(res, error.message);
+        }
+    },
+    logout: async (req, res) => {
+        try {
+            return helper.success(res, "Logged out successfully. Please clear the token on the client side.");
+        } catch (error) {
+            return helper.error(res, error.message);
+        }
+    },
+    dashboard: async (req, res) => {
+        try {
+            let player = await db.users.count({ where: { role: "1" } });
+            let coach = await db.users.count({ where: { role: "2" } });
+
+            let booking = await db.bookings.count();
+            let rating = await db.reviewrating.count();
+            let contact = await db.contactus.count();
+            let faq = await db.faqs.count()
+
+            return helper.success(res, "Dashboard data fetched successfully", {
+                player,
+                coach,
+
+                booking,
+                rating,
+                contact,
+                faq
+            });
+        } catch (error) {
+            return helper.error(res, "Error fetching dashboard data", error);
+        }
+    },
+
+
+    // show monthly growth of users and drivers
+    chartData: async (req, res) => {
+        try {
+            const currentYear = new Date().getFullYear(); 
+            const categories = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            
+            //loop over all month
+            const data = await Promise.all(
+                categories.map(async (_, index) => {
+                    const startOfMonth = new Date(currentYear, index, 1); // create date range per month . start → 2026-03-01 ,       end → 2026-03-31 23:59:59
+                    const endOfMonth = new Date(currentYear, index + 1, 0, 23, 59, 59);
+                      
+                    // count users created on that month
+                    const playerCount = await db.users.count({
+                        where: {
+                            role: "1",
+                            createdAt: {
+                                [Op.between]: [startOfMonth, endOfMonth],
+                            },
+                        },
+                    });
+
+                    // count drivers
+                    const coachCount = await db.users.count({
+                        where: {
+                            role: "2",
+                            createdAt: {
+                                [Op.between]: [startOfMonth, endOfMonth],
+                            },
+                        },
+                    });
+                   
+                    // return month data
+                    return { playerCount, coachCount };
+                })
+            );
+                  
+            // seprate array for chart.   for example - players: [5, 3, 6, ...]      coaches: [2, 1, 4, ...]
+            const playersData = data.map(item => item.playerCount);
+            const coachesData = data.map(item => item.coachCount);
+
+            res.json({
+                data: { players: playersData, coaches: coachesData },
+                categories,
+            });
+        } catch (error) {
+            return helper.error(res, "Error fetching chart data", error);
+        }
+    },
+
+//“Get bank details of logged-in admin
+    AdminBank: async (req, res) => {
+        try {
+            const userId = req.user.id;
+
+
+            // getch user + banks join
+            const find_user = await db.users.findOne({
+                where: { id: userId },
+                include: [
+                    {
+                        model: db.userBanks,
+                        as: 'banks',
+                        required: false,
+                    },
+                ],
+            });
+
+            if (!find_user) {
+                return helper.error(res, "User not found");
+            }
+
+            const bankData = find_user.banks && find_user.banks.length > 0 ? find_user.banks[0] : {};
+
+            return helper.success(res, "Bank Detail fetched successfully", { bankuser: bankData });
+        } catch (error) {
+            return helper.error(res, error.message);
+        }
+    },
+
+    // api for create or update bank details ,      because in admin panel we have add or update admins bank detail api.
+    updateBankDetails: async (req, res) => {
+        try {
+            const userId = req.user.id;
+            const {
+                accountType, bankName, accountCountry, currency, currencyCountry, sortCode,
+                accountName, accountNumber, accountOwnerInfo, holderName, city, address, postalCode, isDefault
+            } = req.body;
+
+            if (!bankName || !accountNumber || !holderName) {
+                return helper.error(res, "Bank name, account number, and holder name are required");
+            }
+
+            let bankDetails = await db.userBanks.findOne({ where: { userId } });
+
+            if (bankDetails) {
+                await db.userBanks.update(
+                    {
+                        accountType, bankName, accountCountry, currency, currencyCountry, sortCode,
+                        accountName, accountNumber, accountOwnerInfo, holderName, city, address, postalCode, isDefault
+                    },
+                    { where: { userId } }
+                );
+            } else {
+                await db.userBanks.create({
+                    userId, accountType, bankName, accountCountry, currency, currencyCountry, sortCode,
+                    accountName, accountNumber, accountOwnerInfo, holderName, city, address, postalCode, isDefault
+                });
+            }
+
+            const updatedBankDetails = await db.userBanks.findOne({ where: { userId } });
+            return helper.success(res, "Bank details updated successfully", updatedBankDetails);
+        } catch (error) {
+            return helper.error(res, error.message);
+        }
+    }
+}

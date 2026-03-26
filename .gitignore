@@ -1,0 +1,13 @@
+client/node_modules/
+server/node_modules/
+
+.env
+client/.env
+server/.env
+
+client/build/
+build/
+dist/
+
+*.log
+.vscode/
